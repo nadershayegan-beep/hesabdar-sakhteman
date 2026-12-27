@@ -194,6 +194,7 @@ function migrate() {
   addCol('invoices', 'recur_period', `TEXT DEFAULT ''`)
   addCol('invoices', 'is_billing', 'INTEGER DEFAULT 0')   // 1 = صورت‌حساب ساکن (شارژ/جریمه)، نه هزینه‌ی صندوق
   addCol('fund_txns', 'peer_fund_id', 'INTEGER')
+  addCol('invoices', 'damage_of', 'INTEGER DEFAULT 0')    // هزینهٔ تعمیری که از محلِ یک بدهیِ تکی (خسارت) پرداخت می‌شود: شناسهٔ آن بدهی
   addCol('invoices', 'single_unit', 'INTEGER DEFAULT 0')  // بدهیِ تکی: شناسهٔ واحدی که این بدهی (خسارت/متفرقه) فقط برای اوست
   addCol('users', 'recovery_hash', `TEXT DEFAULT ''`)     // کد بازیابیِ رمز (فقط هش، هرگز خودِ کد)
   addCol('users', 'recovery_salt', `TEXT DEFAULT ''`)
@@ -1022,6 +1023,7 @@ function deleteInvoice(id) {
   db.prepare(`DELETE FROM invoice_shares WHERE invoice_id=?`).run(id)
   db.prepare(`DELETE FROM expense_payments WHERE invoice_id=?`).run(id)   // پرداخت‌های صندوق به این فاکتور
   db.prepare(`DELETE FROM fund_txns WHERE ref_invoice_id=?`).run(id)      // و خروجی‌های صندوقِ متناظرشان
+  db.prepare(`UPDATE invoices SET damage_of=0 WHERE damage_of=?`).run(id)  // هزینهٔ تعمیرِ واقعی می‌ماند، فقط پیوندش برداشته می‌شود
   db.prepare(`DELETE FROM invoices WHERE id=?`).run(id)
   for (const u of units) applyCreditsOfUnit(u)
 }
@@ -2944,7 +2946,7 @@ const AUDIT_ENT = [
   [/^\/api\/contractor-invoices\/(\d+)$/, 'contractor_invoices', 'فاکتور پیمانکار'], [/^\/api\/expense-payments\/(\d+)$/, 'expense_payments', 'پرداخت هزینه'],
   [/^\/api\/funds\/(\d+)$/, 'funds', 'صندوق'], [/^\/api\/units\/(\d+)$/, 'units', 'واحد'], [/^\/api\/projects\/(\d+)$/, 'projects', 'پروژه']
 ]
-const AUDIT_CREATE = { '/api/unit-debts': ['invoices', 'بدهی واحد'], '/api/invoices': ['invoices', 'فاکتور'], '/api/payments': ['payments', 'دریافتی'], '/api/payments/bulk': ['payments', 'دریافت گروهی'], '/api/contractor-invoices': ['contractor_invoices', 'فاکتور پیمانکار'], '/api/charge/issue': ['invoices', 'صدور شارژ'], '/api/charge/undo': ['invoices', 'برگرداندن صدور شارژ'] }
+const AUDIT_CREATE = { '/api/unit-debts/expense': ['invoices', 'هزینهٔ تعمیر خسارت'], '/api/unit-debts': ['invoices', 'بدهی واحد'], '/api/invoices': ['invoices', 'فاکتور'], '/api/payments': ['payments', 'دریافتی'], '/api/payments/bulk': ['payments', 'دریافت گروهی'], '/api/contractor-invoices': ['contractor_invoices', 'فاکتور پیمانکار'], '/api/charge/issue': ['invoices', 'صدور شارژ'], '/api/charge/undo': ['invoices', 'برگرداندن صدور شارژ'] }
 function auditSnapshot(table, id) {
   const row = db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id); if (!row) return null
   if (table === 'invoices') { row._shares = db.prepare('SELECT unit_id, share_amount FROM invoice_shares WHERE invoice_id=?').all(id); row._fundPaid = invoiceFundPaid(id) }
@@ -3552,6 +3554,11 @@ async function handle(req, res) {
       const r = await saveUnitDebt(null, b, user)
       return r.error ? sendJSON(res, 400, r) : sendJSON(res, 200, r)
     }
+    if (path === '/api/unit-debts/expense' && M === 'POST') {
+      const b = await jbody(req)
+      const r = await saveDamageExpense(db.prepare(`SELECT * FROM invoices WHERE id=?`).get(+b.debtId), b, user)
+      return r.error ? sendJSON(res, 400, r) : sendJSON(res, 200, r)
+    }
     // ثبت گروهی هزینه‌ها (فرم صندوق‌دار) — هر ردیف یک فاکتور با روش پیش‌فرضِ دسته‌اش
     if (path === '/api/invoices/batch' && M === 'POST') {
       const b = await jbody(req)
@@ -3595,7 +3602,9 @@ async function handle(req, res) {
         })
       return sendJSON(res, 200, {
         invoice: invoiceRow(inv), shares, debtors: shares.filter(s => s.remaining > 0),
-        fundPayments: invoiceFundPayments(inv.id), funds: listFunds()
+        fundPayments: invoiceFundPayments(inv.id), funds: listFunds(),
+        repairs: inv.single_unit ? damageExpenses(inv.id) : [],
+        damage: inv.damage_of ? db.prepare(`SELECT i.id, i.title, u.number FROM invoices i LEFT JOIN units u ON u.id=i.single_unit WHERE i.id=?`).get(inv.damage_of) || null : null
       })
     }
     // پرداخت هزینه/فاکتور از صندوق
@@ -3641,7 +3650,10 @@ async function handle(req, res) {
       addFundTxn(fundId, 'in', amount, { ...d, payId: id, note: (projectId ? 'دریافتیِ پروژه — واحد ' : 'دریافتی واحد ') + u.number, by: user.id })
       const targets = Array.isArray(b.invoiceIds) ? b.invoiceIds.map(Number).filter(Boolean) : null
       const allocated = allocatePayment(id, targets)
-      return sendJSON(res, 200, { ok: true, id, allocated, credit: amount - allocated })
+      // اگر این پول بابتِ خسارت بوده و هزینهٔ تعمیرش هنوز پرداخت نشده، رابط پیشنهادِ پرداخت می‌دهد
+      const repairs = db.prepare(`SELECT DISTINCT s.invoice_id d FROM payment_allocations a JOIN invoice_shares s ON s.id=a.share_id JOIN invoices i ON i.id=s.invoice_id WHERE a.payment_id=? AND i.single_unit>0`).all(id)
+        .flatMap(x => damageExpenses(x.d)).filter(e => e.unpaid > 0)
+      return sendJSON(res, 200, { ok: true, id, allocated, credit: amount - allocated, repairs })
     }
     // پرداخت از محل طلبِ واحد — بدون ورود نقدینگی به صندوق؛ بستانکاریِ موجود روی بدهیِ هدف می‌نشیند
     if (path === '/api/pay-from-credit' && M === 'POST') {
@@ -4241,6 +4253,21 @@ function unitDebtCategoryId() {
   return Number(db.prepare(`INSERT INTO expense_categories(name,default_method,include_vacant,default_fund_id,active,sort) VALUES(?,?,?,?,0,97)`)
     .run(name, 'custom', 1, null).lastInsertRowid)
 }
+// هزینهٔ تعمیرِ یک خسارت: از همان صندوقی که پولِ خسارت به آن می‌رود پرداخت می‌شود و هیچ واحدی بابتش بدهکار نمی‌شود
+const damageExpenses = debtId => db.prepare(`SELECT * FROM invoices WHERE damage_of=? ORDER BY g_date, id`).all(debtId)
+  .map(i => { const paid = invoiceFundPaid(i.id); return { id: i.id, title: i.title, vendor: i.vendor, j_date: i.j_date, amount: i.amount, paid, unpaid: i.amount - paid } })
+async function saveDamageExpense(debt, e, user) {
+  if (!debt || !debt.single_unit) return { error: 'بدهیِ خسارت یافت نشد' }
+  const u = db.prepare(`SELECT number FROM units WHERE id=?`).get(debt.single_unit) || {}
+  const amount = Math.round(+e.amount)
+  if (!(amount > 0)) return { error: 'مبلغِ تعمیر را وارد کنید' }
+  const r = await saveInvoice(null, { title: String(e.title || '').trim() || `تعمیر: ${debt.title} (واحد ${u.number || ''})`, categoryId: +e.categoryId, amount,
+    fromFund: true, fundId: debt.fund_id, expenseKind: 'unexpected', paidByManager: false, paidNow: e.paid ? amount : 0,
+    vendor: e.vendor || '', doc: e.doc, jy: e.jy, jm: e.jm, jd: e.jd }, user)
+  if (r.error) return r
+  db.prepare(`UPDATE invoices SET damage_of=? WHERE id=?`).run(debt.id, r.id)
+  return r
+}
 async function saveUnitDebt(cur, b, user) {
   const unitId = cur ? cur.single_unit : +b.unitId
   const u = db.prepare(`SELECT * FROM units WHERE id=?`).get(unitId)
@@ -4269,7 +4296,13 @@ async function saveUnitDebt(cur, b, user) {
   }
   writeShares(id, [{ unit_id: unitId, share_amount: amount }])
   refreshInvoiceStatus(id)
-  return { ok: true, id, amount, unitId, collected: invoiceCollected(id) }
+  let expenseId = 0
+  if (!cur && b.expense) {
+    const r = await saveDamageExpense(db.prepare(`SELECT * FROM invoices WHERE id=?`).get(id), { jy: b.jy, jm: b.jm, jd: b.jd, ...b.expense }, user)
+    if (r.error) return r   // پاسخِ خطا کلِ تراکنش (خودِ بدهی هم) را برمی‌گرداند
+    expenseId = r.id
+  }
+  return { ok: true, id, amount, unitId, expenseId, collected: invoiceCollected(id) }
 }
 
 async function saveInvoice(id, b, user) {

@@ -95,9 +95,10 @@ document.addEventListener('click', e => {
   const r = e.target.closest('[data-rcpt]'); if (r) { e.stopPropagation(); return openReceipt(+r.dataset.rcpt) }
   const w = e.target.closest('[data-rcwa]'); if (w) { e.stopPropagation(); return waReceipt(+w.dataset.rcwa).catch(err => toast(err.message, true)) }
 })
-function receiptOffer(id, msg) {
-  openModal('دریافتی ثبت شد', `<p style="font-size:14px;line-height:2">${esc(msg)}</p><p class="hint">رسیدِ این پرداخت را برای ساکن بفرستید:</p>`,
+function receiptOffer(id, msg, repairs = []) {
+  openModal('دریافتی ثبت شد', `<p style="font-size:14px;line-height:2">${esc(msg)}</p>${repairs.length ? `<div class="notice warn"><span>هزینهٔ تعمیرِ این خسارت هنوز پرداخت نشده: <b>${moneyU(repairs[0].unpaid)}</b></span><button class="btn small primary" id="roRepair">پرداخت از صندوق</button></div>` : ''}<p class="hint">رسیدِ این پرداخت را برای ساکن بفرستید:</p>`,
     `<button class="btn primary" id="roPdf">رسید PDF</button><button class="btn" id="roWa">ارسال در واتساپ</button><button class="btn" id="roClose">بستن</button>`)
+  if ($('#roRepair')) $('#roRepair').onclick = () => payExpenseById(repairs[0].id)
   $('#roPdf').onclick = () => openReceipt(id)
   $('#roWa').onclick = guard(() => waReceipt(id))
   $('#roClose').onclick = closeModal
@@ -849,6 +850,37 @@ VIEWS.invoices = async () => {
 function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms) } }
 
 // ---------- فرم فاکتور ----------
+// فیلدهای «هزینهٔ تعمیر» که از محلِ پولِ خسارت پرداخت می‌شود
+function repairFields(amount) {
+  const cats = META.categories.filter(c => !c.is_charge_cat), def = cats.find(c => /تعمیر/.test(c.name)) || cats.find(c => /سایر|متفرقه/.test(c.name)) || cats[0]
+  return `<div class="frow">
+      <label class="f">مبلغ تعمیر (${curFa()})<input class="inp num" id="rpAmount" data-money="rpHint" inputmode="numeric" value="${amount ? sep(Math.round(r2d(amount))) : ''}"><span class="hint" id="rpHint"></span></label>
+      <label class="f">دستهٔ هزینه<select class="inp" id="rpCat">${cats.map(c => `<option value="${c.id}" ${def && c.id === def.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
+    </div>
+    <label class="f">پرداخت به (تعمیرکار / فروشنده)<input class="inp" id="rpVendor"></label>
+    <div class="f"><span>هزینهٔ تعمیر پرداخت شد؟</span><div class="seg" id="rpPaid">
+      <button type="button" class="t on" data-rp="0">هنوز نه، بعد از گرفتن پول</button><button type="button" class="t" data-rp="1">بله، از همین صندوق</button></div></div>`
+}
+function wireRepair() { document.querySelectorAll('[data-rp]').forEach(b => b.onclick = () => document.querySelectorAll('[data-rp]').forEach(x => x.classList.toggle('on', x === b))) }
+function readRepair() {
+  const amount = readMoney($('#rpAmount')); if (!(amount > 0)) throw new Error('مبلغ تعمیر را وارد کنید')
+  return { amount, categoryId: +$('#rpCat').value, vendor: $('#rpVendor').value.trim(), paid: document.querySelector('[data-rp].on').dataset.rp === '1' }
+}
+// افزودنِ هزینهٔ تعمیر به خسارتی که قبلاً ثبت شده
+function repairForm(debt) {
+  const store = { doc: null }
+  const body = openModal(`هزینهٔ تعمیر: ${debt.title}`, `<div class="form">
+    <div class="notice info u-m0"><span>از «${esc(debt.fundName)}» پرداخت می‌شود؛ همان صندوقی که پولِ خسارت به آن می‌رود. هیچ واحدی بابتش بدهکار نمی‌شود.</span></div>
+    ${repairFields(debt.amount)}<label class="f">تاریخ${dateBoxHtml('rp')}</label>${docPickerHtml('rpDoc')}</div>`,
+    `<button class="btn primary" id="rpSave">ثبت هزینه</button><button class="btn" id="rpCancel">انصراف</button>`)
+  wireToday(body); wireMoney(body); wireDocPicker('rpDoc', store); wireRepair()
+  $('#rpCancel').onclick = closeModal
+  $('#rpSave').onclick = guard(async () => {
+    const r = await post('/api/unit-debts/expense', { debtId: debt.id, ...readRepair(), doc: store.doc, ...readDate('rp') })
+    closeModal(); toast(r.fundPaidNow > 0 ? 'هزینهٔ تعمیر ثبت و از صندوق پرداخت شد' : 'هزینهٔ تعمیر ثبت شد؛ هنوز پرداخت نشده'); refresh()
+  })
+}
+const payExpenseById = guard(async id => { const d = await api('/api/invoice/' + id); payExpenseForm(d.invoice, d.funds) })
 // بدهیِ تکی برای یک واحد: خسارت، تعویض کلید و هر چیزی که فقط همین واحد باید بدهد
 function unitDebtForm(unitId, inv = null) {
   const u = unitById(unitId) || {}, store = { doc: null }
@@ -865,17 +897,29 @@ function unitDebtForm(unitId, inv = null) {
     <label class="f">وقتی پرداخت کرد، به کدام صندوق برود؟<select class="inp" id="udFund">${funds.map(f => `<option value="${f.id}" ${f.id === defFund ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label>
     <label class="f">توضیح (اختیاری)<input class="inp" id="udNote" value="${esc(inv ? inv.note || '' : '')}"></label>
     ${docPickerHtml('udDoc')}
-    <p class="hint u-m0">اگر برای تعمیرش هم خرج کرده‌اید، آن خرج را جدا با «＋ فاکتور ← خرجِ جاری» ثبت کنید.</p></div>`,
+    ${inv ? '' : `<label class="check"><input type="checkbox" id="udRepair"> تعمیرش هم هزینه دارد و از همین پول پرداخت می‌شود</label>
+    <div class="form" id="udRepairBox" hidden>${repairFields(0)}
+      <p class="hint u-m0">این هزینه از همان صندوقِ بالا پرداخت می‌شود و هیچ واحد دیگری بابتش بدهکار نمی‌شود.</p></div>`}</div>`,
     `<button class="btn primary" id="udSave">${inv ? 'ذخیرهٔ تغییرات' : 'ثبت بدهی'}</button><button class="btn" id="udCancel">انصراف</button>`)
   wireToday(body); wireMoney(body); wireDocPicker('udDoc', store)
   $('#udCancel').onclick = closeModal
+  if ($('#udRepair')) {
+    wireRepair()
+    // مبلغ تعمیر تا وقتی دستی عوض نشده، با مبلغ بدهی یکی می‌ماند
+    let own = false
+    const mirror = () => { if (!own) $('#rpAmount').value = $('#udAmount').value }
+    $('#rpAmount').addEventListener('input', () => { own = true })
+    $('#udAmount').addEventListener('input', mirror)
+    $('#udRepair').onchange = () => { $('#udRepairBox').hidden = !$('#udRepair').checked; mirror() }
+  }
   $('#udSave').onclick = guard(async () => {
     const p = { unitId, title: $('#udTitle').value.trim(), amount: readMoney($('#udAmount')), fundId: +$('#udFund').value, note: $('#udNote').value.trim(), doc: store.doc, ...readDate('ud') }
     if (!p.title) throw new Error('بنویسید این بدهی بابت چیست')
     if (!(p.amount > 0)) throw new Error('مبلغ را وارد کنید')
+    if ($('#udRepair') && $('#udRepair').checked) p.expense = readRepair()
     const r = inv ? await post('/api/invoices/' + inv.id, p, 'PUT') : await post('/api/unit-debts', p)
     closeModal()
-    toast(`بدهی ${moneyU(r.amount)} برای واحد ${faDigit(u.number || '')} ${inv ? 'ویرایش' : 'ثبت'} شد${r.collected > 0 ? ` · ${moneyU(r.collected)} از آن پرداخت‌شده است` : ''}`)
+    toast(`بدهی ${moneyU(r.amount)} برای واحد ${faDigit(u.number || '')} ${inv ? 'ویرایش' : 'ثبت'} شد${r.collected > 0 ? ` · ${moneyU(r.collected)} از آن پرداخت‌شده است` : ''}${r.expenseId ? ' · هزینهٔ تعمیر هم ثبت شد' : ''}`)
     refresh()
   })
 }
@@ -1080,7 +1124,8 @@ const showInvoice = guard(async id => {
         ? kpi('پرداخت‌شده از صندوق', money(i.fundPaid)) + kpi('بدهی صندوق به فاکتور', money(i.fundUnpaid), '', i.fundUnpaid > 0 ? 'bad' : '')
         : kpi('وصول‌شده', money(i.collected)) + kpi('مانده', money(i.remaining), '', i.remaining > 0 ? 'bad' : '')}
     </div>
-    ${i.from_fund ? `<div class="notice info" style="margin:0 0 12px">هزینهٔ جاری: از صندوق «${esc(i.fundName)}» پرداخت می‌شود و بین واحدها تقسیم نمی‌شود (از محل شارژِ ماهانه).</div>` : ''}
+    ${d.damage ? `<div class="notice info" style="margin:0 0 12px"><span>هزینهٔ تعمیرِ خسارتِ واحد ${escFa(d.damage.number || '')} («${esc(d.damage.title)}»). از «${esc(i.fundName)}» و از محلِ پولِ همان واحد پرداخت می‌شود؛ بقیهٔ واحدها بدهکار نمی‌شوند.</span><button class="link" data-opendoc="${d.damage.id}">دیدن بدهی</button></div>`
+      : i.from_fund ? `<div class="notice info" style="margin:0 0 12px">هزینهٔ جاری: از صندوق «${esc(i.fundName)}» پرداخت می‌شود و بین واحدها تقسیم نمی‌شود (از محل شارژِ ماهانه).</div>` : ''}
     <div class="pline"><span>شمارهٔ سند (سیستمی)</span><b class="num">${faDigit(i.seqNo || i.id)}</b></div>
     <div class="pline"><span>دسته</span><b>${esc(i.categoryName)}</b></div>
     <div class="pline"><span>تاریخ</span><b class="num">${faDigit(i.j_date)}</b></div>
@@ -1103,6 +1148,11 @@ const showInvoice = guard(async id => {
       </tbody><tfoot><tr><td colspan="${i.method === 'occ_common' ? 6 : 2}">جمع</td><td class="num">${money(i.amount)}</td><td class="num">${money(i.collected)}</td><td class="num">${money(i.remaining)}</td></tr></tfoot></table></div>
     ${d.debtors.length ? `<h4 style="margin:16px 0 8px">بدهکاران این فاکتور (${faDigit(d.debtors.length)})</h4>
       <div class="tablewrap"><table class="tx"><tbody>${d.debtors.map(s => `<tr><td><b>واحد ${escFa(s.number)}</b> ${esc(s.resident_name || '')}</td><td class="num amt-out">${money(s.remaining)}</td></tr>`).join('')}</tbody></table></div>` : ''}`}
+    ${i.single_unit ? `<h4 style="margin:18px 0 8px">هزینهٔ تعمیر این خسارت</h4>
+      ${(d.repairs || []).length ? `<div class="tablewrap"><table class="tx"><thead><tr><th>شرح</th><th>مبلغ</th><th>پرداخت‌شده</th><th>وضعیت</th></tr></thead><tbody>
+        ${d.repairs.map(e => `<tr class="clickable" data-opendoc="${e.id}"><td><b>${esc(e.title)}</b>${e.vendor ? `<br><span class="hint">${esc(e.vendor)}</span>` : ''}</td><td class="num">${money(e.amount)}</td><td class="num">${money(e.paid)}</td>
+          <td>${e.unpaid > 0 ? (isAdmin() ? `<button class="btn tiny primary" data-payrep="${e.id}">پرداخت از صندوق</button>` : '<span class="badge b-open">پرداخت‌نشده</span>') : '<span class="badge b-settled">تسویه</span>'}</td></tr>`).join('')}
+        </tbody></table></div>` : '<p class="hint" style="margin:0">هزینه‌ای برای تعمیر ثبت نشده است.</p>'}` : ''}
     ${i.payable ? `<h4 style="margin:18px 0 8px">پرداخت این هزینه از صندوق</h4>
       <div class="pline"><span>پرداخت‌شده از صندوق‌ها</span><b class="num amt-in">${money(i.fundPaid)}</b></div>
       <div class="pline"><span>پرداخت‌نشده (بدهی صندوق به این هزینه)</span><b class="num ${i.fundUnpaid > 0 ? 'amt-out' : 'pos'}">${money(i.fundUnpaid)}</b></div>
@@ -1112,10 +1162,14 @@ const showInvoice = guard(async id => {
           <td class="num">${faDigit(ep.j_date)}</td><td class="num amt-out">${money(ep.amount)}</td>
           ${adminOnly(`<td><button class="del" data-delep="${ep.id}">🗑</button></td>`)}</tr>`).join('')}
         </tbody></table></div>` : '<p class="hint" style="margin:6px 0 0">هنوز از هیچ صندوقی پرداخت نشده است.</p>'}` : ''}`,
-    `${adminOnly(`<button class="btn" id="invEdit">✏️ ویرایش</button>`)}${(isAdmin() && i.payable && i.fundUnpaid > 0) ? `<button class="btn primary" id="invPay">💸 پرداخت از صندوق</button>` : ''}<a class="btn" href="/api/export/invoice?id=${i.id}">⬇️ اکسل</a><button class="btn" id="invClose">بستن</button>`)
+    `${adminOnly(`<button class="btn" id="invEdit">✏️ ویرایش</button>`)}${isAdmin() && i.single_unit ? `${(d.repairs || []).length ? '' : '<button class="btn" id="invRepair">＋ هزینهٔ تعمیر</button>'}${i.remaining > 0 ? '<button class="btn primary" id="invCollect">دریافت پول</button>' : ''}` : ''}${(isAdmin() && i.payable && i.fundUnpaid > 0) ? `<button class="btn primary" id="invPay">💸 پرداخت از صندوق</button>` : ''}<a class="btn" href="/api/export/invoice?id=${i.id}">⬇️ اکسل</a><button class="btn" id="invClose">بستن</button>`)
   $('#invClose').onclick = closeModal
   if ($('#invEdit')) $('#invEdit').onclick = () => { closeModal(); invoiceForm(i) }
   if ($('#invPay')) $('#invPay').onclick = () => payExpenseForm(i, d.funds)
+  if ($('#invRepair')) $('#invRepair').onclick = () => repairForm(i)
+  if ($('#invCollect')) $('#invCollect').onclick = () => paymentForm(i.single_unit, null, null, 0, false, { invoiceId: i.id, amount: i.remaining, fundId: i.fund_id })
+  document.querySelectorAll('[data-opendoc]').forEach(b => b.onclick = e => { if (!e.target.closest('[data-payrep]')) showInvoice(+b.dataset.opendoc) })
+  document.querySelectorAll('[data-payrep]').forEach(b => b.onclick = e => { e.stopPropagation(); payExpenseById(+b.dataset.payrep) })
   if ($('#invBreakdownPdf')) $('#invBreakdownPdf').onclick = () => {
     const rel = '/print/invoice/' + i.id
     if (IS_DESKTOP && window.hesabdar.savePdf) { toast('در حال ساخت صورت‌ریز…'); window.hesabdar.savePdf(rel, `صورت‌ریز ${i.title}`).then(x => toast(x && x.ok ? 'PDF ذخیره شد' : 'ناموفق', !(x && x.ok))) }
@@ -1290,7 +1344,7 @@ function bulkPaymentForm() {
   })
 }
 
-function paymentForm(presetUnit, pay, after, presetProject, creditMode) {
+function paymentForm(presetUnit, pay, after, presetProject, creditMode, preset = null) {
   const store = { doc: null }
   const forProject = +presetProject || 0
   const units = META.units.filter(u => u.active || (pay && u.id === pay.unit_id))
@@ -1300,7 +1354,7 @@ function paymentForm(presetUnit, pay, after, presetProject, creditMode) {
     <div class="form">
       <div class="frow">
         <label class="f">واحد<select class="inp" id="pyUnit">${units.map(u => `<option value="${u.id}" ${selUnit === u.id ? 'selected' : ''}>واحد ${escFa(u.number)}${u.resident_name ? ' — ' + esc(u.resident_name) : ''}</option>`).join('')}</select></label>
-        <label class="f">مبلغ (${curFa()})<input class="inp num" id="pyAmount" data-money="pyHint" inputmode="numeric" value="${pay ? sep(Math.round(r2d(pay.amount))) : ''}"><span class="hint" id="pyHint"></span></label>
+        <label class="f">مبلغ (${curFa()})<input class="inp num" id="pyAmount" data-money="pyHint" inputmode="numeric" value="${pay ? sep(Math.round(r2d(pay.amount))) : preset ? sep(Math.round(r2d(preset.amount))) : ''}"><span class="hint" id="pyHint"></span></label>
       </div>
       ${!pay && (creditMode || forProject) ? `<div class="frow"><label class="f" ${creditMode ? 'hidden' : ''}>منبع پرداخت<select class="inp" id="pySource">
         <option value="cash" ${creditMode ? '' : 'selected'}>واریز نقدی (به صندوق)</option>
@@ -1309,7 +1363,7 @@ function paymentForm(presetUnit, pay, after, presetProject, creditMode) {
       ${creditMode ? '<p class="hint u-m0">پولی که این واحد قبلاً بیشتر از بدهی‌اش داده، روی بدهی‌های تیک‌خورده می‌نشیند. پولی وارد صندوق نمی‌شود.</p>' : ''}
       <div class="frow">
         <label class="f">تاریخ${dateBoxHtml('py', payJ)}</label>
-        <label class="f" id="pyFundWrap">صندوق مقصد<select class="inp" id="pyFund">${META.funds.map(f => `<option value="${f.id}" ${pay && pay.fund_id === f.id ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label>
+        <label class="f" id="pyFundWrap">صندوق مقصد<select class="inp" id="pyFund">${META.funds.map(f => `<option value="${f.id}" ${(pay ? pay.fund_id : preset && preset.fundId) === f.id ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label>
       </div>
       <div class="frow" id="pyMethodRow">
         <label class="f">روش پرداخت<select class="inp" id="pyMethod"><option value="">—</option>${META.payMethods.map(m => `<option ${pay && pay.method === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></label>
@@ -1342,7 +1396,7 @@ function paymentForm(presetUnit, pay, after, presetProject, creditMode) {
     $('#pyCredit').textContent = d.credit > 0 ? `پیش‌پرداختِ فعلیِ واحد: ${moneyU(d.credit)}` : ''
     if (forProject && !isCredit()) $('#pyOpen').innerHTML = '<div class="empty">این پرداخت بابت شارژِ پروژه ثبت می‌شود؛ اگر بیشتر از سهم نهایی باشد، به‌صورت پیش‌پرداختِ پروژه برای واحد می‌ماند.</div>'
     else $('#pyOpen').innerHTML = d.rows.length ? `<div class="tablewrap"><table class="tx"><thead><tr><th></th><th>فاکتور</th><th>تاریخ</th><th>مانده</th></tr></thead><tbody>
-      ${d.rows.map(r => `<tr><td>${pay ? '' : `<input type="checkbox" data-inv="${r.invoice_id}" class="u-chk">`}</td>
+      ${d.rows.map(r => `<tr><td>${pay ? '' : `<input type="checkbox" data-inv="${r.invoice_id}" ${preset && preset.invoiceId === r.invoice_id ? 'checked' : ''} class="u-chk">`}</td>
         <td>${esc(r.title)}</td><td class="num">${r.is_opening ? 'انتقالی' : faDigit(r.j_date)}</td><td class="num amt-out">${money(r.remaining)}</td></tr>`).join('')}
       </tbody></table></div>` : '<div class="empty">این واحد بدهی بازی ندارد — مبلغ به‌عنوان پیش‌پرداخت ثبت می‌شود</div>'
     syncSource()
@@ -1379,7 +1433,7 @@ function paymentForm(presetUnit, pay, after, presetProject, creditMode) {
     const msg = forProject ? (r.credit > 0 ? `پرداختِ پروژه ثبت شد — ${moneyU(r.allocated)} بابت سهم و ${moneyU(r.credit)} پیش‌پرداختِ پروژه` : `پرداختِ پروژه ثبت شد`)
       : (r.credit > 0 ? `ثبت شد — ${moneyU(r.allocated)} تسویه و ${moneyU(r.credit)} پیش‌پرداخت شد` : `دریافتی ثبت و ${moneyU(r.allocated)} تسویه شد`)
     after ? after() : refresh()
-    receiptOffer(r.id, msg)
+    receiptOffer(r.id, msg, r.repairs || [])
   })
 }
 
