@@ -1764,7 +1764,7 @@ function managerReport(from, to) {
     const open = f.opening_balance + before
     return { id: f.id, name: f.name, open, in: inn, out, transfer: trIn - trOut, close: open + inn - out + trIn - trOut }
   })
-  const invRows = invs.map(i => { const c = invoiceCollected(i.id); return { id: i.id, title: i.title, j_date: i.j_date, category: i.category, amount: i.amount, collected: c, remaining: i.amount - c, kindFa: EXPENSE_KIND_FA[i.expense_kind] || '' } })
+  const invRows = invs.map(i => { const c = invoiceCollected(i.id); return { id: i.id, title: i.title, j_date: i.j_date, category: i.category, amount: i.amount, collected: c, remaining: i.from_fund ? 0 : i.amount - c, fromFund: !!i.from_fund, kindFa: EXPENSE_KIND_FA[i.expense_kind] || '' } })
     .sort((a, b) => b.id - a.id)
   return {
     from, to,
@@ -2404,12 +2404,15 @@ function expensesReport(opts) {
   const invoices = projInvoices || invRows.map(inv => {
     const collected = invoiceCollected(inv.id)
     const cat = inv.category_id ? ((db.prepare(`SELECT name FROM expense_categories WHERE id=?`).get(inv.category_id) || {}).name || '') : ''
-    return { id: inv.id, title: inv.title, category: cat || '—', j_date: inv.j_date, methodFa: METHOD_FA[inv.method] || inv.method, amount: inv.amount, collected, remaining: inv.amount - collected, isBilling: !!inv.is_billing }
+    return { id: inv.id, title: inv.title, category: cat || '—', j_date: inv.j_date, methodFa: inv.from_fund ? 'از صندوق' : inv.single_unit ? 'فقط یک واحد' : METHOD_FA[inv.method] || inv.method, amount: inv.amount, collected,
+      remaining: inv.from_fund ? 0 : inv.amount - collected,   // خرجِ صندوق را هیچ ساکنی بدهکار نیست
+      fromFund: !!inv.from_fund, isBilling: !!(inv.is_billing || inv.is_charge) }
   })
   // در حالت پروژه جمعِ ریز فاکتورها = خالص (خرید − فروش)
   const totals = projInvoices
     ? { amount: invoices.reduce((s, i) => s + (i.isSale ? -i.amount : i.amount), 0), collected: invoices.reduce((s, i) => s + (i.isSale ? -i.collected : i.collected), 0), remaining: invoices.reduce((s, i) => s + (i.isSale ? -i.remaining : i.remaining), 0) }
-    : { amount: invoices.reduce((s, i) => s + i.amount, 0), collected: invoices.reduce((s, i) => s + i.collected, 0), remaining: invoices.reduce((s, i) => s + i.remaining, 0) }
+    // «هزینه» فقط خرجِ واقعیِ ساختمان است؛ شارژ و خسارت مبلغی است که از ساکن خواسته شده
+    : { amount: invoices.reduce((s, i) => s + i.amount, 0), expense: invoices.reduce((s, i) => s + (i.isBilling ? 0 : i.amount), 0), billed: invoices.reduce((s, i) => s + (i.isBilling ? i.amount : 0), 0), collected: invoices.reduce((s, i) => s + i.collected, 0), remaining: invoices.reduce((s, i) => s + i.remaining, 0) }
   const um = {}
   for (const inv of invRows)
     for (const s of db.prepare(`SELECT s.*, u.number, u.resident_name FROM invoice_shares s JOIN units u ON u.id=s.unit_id WHERE s.invoice_id=?`).all(inv.id)) {
@@ -2861,7 +2864,8 @@ function printExpensesHtml(r) {
   const inner = `
     ${printHdr('گزارش هزینه‌کرد و شفاف‌سازی', hEsc(r.scopeLabel))}
     <div class="kpis">
-      ${kpi('جمع هزینه‌ها', pMoney(r.totals.amount) + ' ' + U)}
+      ${kpi('جمع هزینه‌ها', pMoney(r.isProject ? r.totals.amount : r.totals.expense) + ' ' + U)}
+      ${r.totals.billed ? kpi('شارژ و خسارتِ صادرشده', pMoney(r.totals.billed) + ' ' + U) : ''}
       ${kpi('وصول از ساکنین', pMoney(r.residentCollected != null ? r.residentCollected : r.totals.collected) + ' ' + U)}
       ${kpi(r.isProject ? 'مانده بدهی ساکنین (طبق مصوبه)' : 'مانده بدهی ساکنین', pMoney(r.unitDebt) + ' ' + U, r.unitDebt > 0 ? 'warn' : 'ok')}
       ${r.unitCredit ? kpi(r.isProject ? 'مازاد نسبت به هزینهٔ واقعی' : 'پیش‌پرداخت ساکنین', pMoney(r.unitCredit) + ' ' + U, 'ok') : ''}
@@ -2872,9 +2876,9 @@ function printExpensesHtml(r) {
     <div class="sech">ریز فاکتورها — بابت چه چیزی</div>
     <table><thead><tr><th>شرح</th><th>${r.isProject ? 'پیمانکار' : 'دسته'}</th><th>تاریخ</th><th>${r.isProject ? 'توضیح' : 'روش تقسیم'}</th><th class="num">مبلغ</th><th class="num">${r.isProject ? 'پرداخت‌شده' : 'وصول‌شده'}</th><th class="num">مانده</th></tr></thead><tbody>
     ${r.invoices.length ? r.invoices.map(i => `<tr><td>${hEsc(i.title)}${i.isSale ? ' (فروش)' : ''}</td><td>${hEsc(i.category)}</td><td class="num">${i.j_date ? faNum(i.j_date) : '—'}</td>
-      <td>${hEsc(i.methodFa)}</td><td class="num">${pm(i.isSale ? -i.amount : i.amount)}</td><td class="num">${pMoney(i.collected)}</td><td class="num">${i.remaining ? pMoney(i.remaining) : '—'}</td></tr>`).join('')
+      <td>${hEsc(i.methodFa)}</td><td class="num">${pm(i.isSale ? -i.amount : i.amount)}</td><td class="num">${i.fromFund ? '—' : pMoney(i.collected)}</td><td class="num">${i.remaining ? pMoney(i.remaining) : '—'}</td></tr>`).join('')
     : '<tr><td colspan="7" style="text-align:center;color:#888">فاکتوری در این محدوده نیست</td></tr>'}
-    <tr class="tot"><td colspan="4">جمع${r.isProject ? ' (خرید منهای فروش)' : ''}</td><td class="num">${pm(r.totals.amount)}</td><td class="num">${pm(r.totals.collected)}</td><td class="num">${pm(r.totals.remaining)}</td></tr>
+    <tr class="tot"><td colspan="4">جمع${r.isProject ? ' (خرید منهای فروش)' : r.totals.billed ? ' همهٔ ردیف‌ها (هزینه و شارژ)' : ''}</td><td class="num">${pm(r.totals.amount)}</td><td class="num">${pm(r.totals.collected)}</td><td class="num">${pm(r.totals.remaining)}</td></tr>
     </tbody></table>
     <div class="sech">تفکیک هر واحد</div>
     <div class="sub">مانده = سهم منهای پرداختی؛ عددِ داخلِ پرانتز یعنی پیش‌پرداخت (مازاد).</div>

@@ -1794,7 +1794,8 @@ REPORTS.expenses = async () => {
     ${!r ? `<div class="empty">${expMode === 'project' ? 'یک پروژه را انتخاب کنید' : 'چند فاکتور را انتخاب کنید'}</div>` : `
     <div class="panel"><h3 style="margin:0 0 4px">${esc(META.buildingName)} — گزارش هزینه‌کرد</h3><p class="sub">${esc(r.scopeLabel)}</p></div>
     <div class="kpis">
-      ${kpi('جمع هزینه‌ها', money(r.totals.amount))}
+      ${kpi('جمع هزینه‌ها', money(r.isProject ? r.totals.amount : r.totals.expense))}
+      ${r.totals.billed ? kpi('شارژ و خسارتِ صادرشده', money(r.totals.billed)) : ''}
       ${kpi('وصول از ساکنین', money(r.totals.collected))}
       ${kpi('مانده بدهی ساکنین', money(r.unitDebt), '', r.unitDebt > 0 ? 'bad' : '')}
       ${r.unitCredit ? kpi(TERMS.residentCredit, money(r.unitCredit)) : ''}
@@ -1806,8 +1807,8 @@ REPORTS.expenses = async () => {
       <thead><tr><th>شرح</th><th>${r.isProject ? 'پیمانکار' : 'دسته'}</th><th>تاریخ</th><th>${r.isProject ? 'توضیح' : 'تقسیم'}</th><th>مبلغ کل</th><th>${r.isProject ? 'پرداخت‌شده' : 'وصول‌شده'}</th><th>مانده</th></tr></thead><tbody>
       ${r.invoices.length ? r.invoices.map(i => `<tr class="clickable" data-inv="${i.id}"><td><b>${esc(i.title)}</b></td><td>${esc(i.category)}</td>
         <td class="num">${i.j_date ? faDigit(i.j_date) : '—'}</td><td><span class="catpill">${esc(i.methodFa)}</span></td>
-        <td class="num">${money(i.amount)}</td><td class="num amt-in">${money(i.collected)}</td><td class="num ${i.remaining > 0 ? 'amt-out' : ''}">${money(i.remaining)}</td></tr>`).join('') : emptyRow(7, 'فاکتوری در این محدوده نیست')}
-      </tbody><tfoot><tr><td colspan="4">جمع</td><td class="num">${money(r.totals.amount)}</td><td class="num">${money(r.totals.collected)}</td><td class="num">${money(r.totals.remaining)}</td></tr></tfoot></table></div></div>
+        <td class="num">${money(i.amount)}</td><td class="num amt-in">${i.fromFund ? '—' : money(i.collected)}</td><td class="num ${i.remaining > 0 ? 'amt-out' : ''}">${i.fromFund ? '—' : money(i.remaining)}</td></tr>`).join('') : emptyRow(7, 'فاکتوری در این محدوده نیست')}
+      </tbody><tfoot><tr><td colspan="4">جمع${r.totals.billed ? ' همهٔ ردیف‌ها (هزینه و شارژ)' : ''}</td><td class="num">${money(r.totals.amount)}</td><td class="num">${money(r.totals.collected)}</td><td class="num">${money(r.totals.remaining)}</td></tr></tfoot></table></div></div>
     <div class="panel"><div class="phead"><b>تفکیک هر واحد</b></div><div class="tablewrap"><table class="tx">
       <thead><tr><th>واحد</th><th>ساکن</th><th>سهم</th><th>پرداختی</th><th>وضعیت</th></tr></thead><tbody>
       ${r.units.length ? r.units.map(u => `<tr class="clickable" data-unit="${u.unit_id}"><td><b>${escFa(u.number)}</b></td><td>${esc(u.resident_name || '—')}</td>
@@ -1973,8 +1974,8 @@ REPORTS.manager = async () => {
     <div class="panel"><div class="phead"><b>مانده‌ی فاکتورهای دوره</b></div><div class="tablewrap"><table class="tx">
       <thead><tr><th>عنوان</th><th>دسته</th><th>تاریخ</th><th>مبلغ</th><th>وصول‌شده</th><th>مانده</th></tr></thead><tbody>
       ${r.invoices.length ? r.invoices.map(i => `<tr class="clickable" data-inv="${i.id}"><td>${esc(i.title)}</td><td><span class="catpill">${esc(i.category || '—')}</span></td>
-        <td class="num">${faDigit(i.j_date)}</td><td class="num">${money(i.amount)}</td><td class="num amt-in">${money(i.collected)}</td>
-        <td class="num ${i.remaining > 0 ? 'amt-out' : ''}">${money(i.remaining)}</td></tr>`).join('') : emptyRow(6, 'فاکتوری در این دوره نبوده')}
+        <td class="num">${faDigit(i.j_date)}</td><td class="num">${money(i.amount)}</td><td class="num amt-in">${i.fromFund ? '—' : money(i.collected)}</td>
+        <td class="num ${i.remaining > 0 ? 'amt-out' : ''}">${i.fromFund ? '<span class="hint">از صندوق</span>' : money(i.remaining)}</td></tr>`).join('') : emptyRow(6, 'فاکتوری در این دوره نبوده')}
       </tbody></table></div></div>
     <div class="panel printhide" id="boardBook"></div>`
   wireCommon(); wireToday($('#repBody'))
