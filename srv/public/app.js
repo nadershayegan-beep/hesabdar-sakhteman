@@ -810,7 +810,7 @@ VIEWS.invoices = async () => {
       <thead><tr><th>شماره سند</th><th>عنوان</th><th>دسته</th><th>تاریخ</th><th>تقسیم</th><th>مبلغ</th><th>پرداخت‌شده</th><th>مانده</th><th>وضعیت</th>${adminOnly('<th></th>')}</tr></thead>
       <tbody id="invBody">${rows.length ? rows.map(i => `<tr class="clickable" data-inv="${i.id}" data-q="${esc(invQ(i))}" ${qn && !invQ(i).includes(qn) ? 'hidden' : ''}>
         <td class="num"><b>${faDigit(i.seqNo || i.id)}</b></td>
-        <td><b>${esc(i.title)}</b>${i.is_charge ? ' <span class="badge b-charge">شارژ</span>' : ''}${i.from_fund ? ' <span class="badge b-charge">جاری — از صندوق</span>' : ''}${i.paid_by_manager ? ' <span class="badge b-mgr">جیب مدیر</span>' : ''}${(i.payable && i.fundUnpaid > 0) ? ' <span class="badge b-open">از صندوق پرداخت‌نشده</span>' : (i.payable && i.fundPaid > 0 ? ' <span class="badge b-settled">از صندوق پرداخت‌شده</span>' : '')}${i.vendor ? `<br><span class="dim" style="font-size:11px;color:var(--faint)">${esc(i.vendor)}</span>` : ''}</td>
+        <td><b>${esc(i.title)}</b>${i.is_charge ? ' <span class="badge b-charge">شارژ</span>' : ''}${i.single_unit ? ` <span class="badge b-open">فقط واحد ${escFa((unitById(i.single_unit) || {}).number || '')}</span>` : ''}${i.from_fund ? ' <span class="badge b-charge">جاری — از صندوق</span>' : ''}${i.paid_by_manager ? ' <span class="badge b-mgr">جیب مدیر</span>' : ''}${(i.payable && i.fundUnpaid > 0) ? ' <span class="badge b-open">از صندوق پرداخت‌نشده</span>' : (i.payable && i.fundPaid > 0 ? ' <span class="badge b-settled">از صندوق پرداخت‌شده</span>' : '')}${i.vendor ? `<br><span class="dim" style="font-size:11px;color:var(--faint)">${esc(i.vendor)}</span>` : ''}</td>
         <td><span class="catpill">${esc(i.categoryName)}</span></td>
         <td class="num">${faDigit(i.j_date)}</td>
         <td>${i.from_fund ? '<span class="dim">—</span>' : `<span class="catpill">${esc(i.methodFa)}</span>`}</td>
@@ -849,7 +849,39 @@ VIEWS.invoices = async () => {
 function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms) } }
 
 // ---------- فرم فاکتور ----------
+// بدهیِ تکی برای یک واحد: خسارت، تعویض کلید و هر چیزی که فقط همین واحد باید بدهد
+function unitDebtForm(unitId, inv = null) {
+  const u = unitById(unitId) || {}, store = { doc: null }
+  const funds = META.funds.filter(f => f.bucket !== 'project')
+  const defFund = inv ? inv.fund_id : (funds.find(f => f.bucket === 'omrani') || funds[0] || {}).id
+  const j = inv ? { jy: +inv.j_date.slice(0, 4), jm: +inv.j_date.slice(5, 7), jd: +inv.j_date.slice(8, 10) } : null
+  const body = openModal(`${inv ? 'ویرایش بدهی' : 'ثبت بدهی برای'} واحد ${faDigit(u.number || '')}`, `<div class="form">
+    <div class="notice info u-m0"><span>این مبلغ فقط به بدهیِ ${u.resident_name ? `<b>${esc(u.resident_name)}</b>` : 'همین واحد'} اضافه می‌شود. جزو هزینه‌های ساختمان نیست و پولی از صندوق کم نمی‌کند.</span></div>
+    <label class="f">بابت چیست؟<input class="inp" id="udTitle" placeholder="مثلاً: خسارت به درب پارکینگ" value="${esc(inv ? inv.title : '')}"></label>
+    <div class="frow">
+      <label class="f">مبلغ (${curFa()})<input class="inp num" id="udAmount" data-money="udHint" inputmode="numeric" value="${inv ? sep(Math.round(r2d(inv.amount))) : ''}"><span class="hint" id="udHint"></span></label>
+      <label class="f">تاریخ${dateBoxHtml('ud', j)}</label>
+    </div>
+    <label class="f">وقتی پرداخت کرد، به کدام صندوق برود؟<select class="inp" id="udFund">${funds.map(f => `<option value="${f.id}" ${f.id === defFund ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label>
+    <label class="f">توضیح (اختیاری)<input class="inp" id="udNote" value="${esc(inv ? inv.note || '' : '')}"></label>
+    ${docPickerHtml('udDoc')}
+    <p class="hint u-m0">اگر برای تعمیرش هم خرج کرده‌اید، آن خرج را جدا با «＋ فاکتور ← خرجِ جاری» ثبت کنید.</p></div>`,
+    `<button class="btn primary" id="udSave">${inv ? 'ذخیرهٔ تغییرات' : 'ثبت بدهی'}</button><button class="btn" id="udCancel">انصراف</button>`)
+  wireToday(body); wireMoney(body); wireDocPicker('udDoc', store)
+  $('#udCancel').onclick = closeModal
+  $('#udSave').onclick = guard(async () => {
+    const p = { unitId, title: $('#udTitle').value.trim(), amount: readMoney($('#udAmount')), fundId: +$('#udFund').value, note: $('#udNote').value.trim(), doc: store.doc, ...readDate('ud') }
+    if (!p.title) throw new Error('بنویسید این بدهی بابت چیست')
+    if (!(p.amount > 0)) throw new Error('مبلغ را وارد کنید')
+    const r = inv ? await post('/api/invoices/' + inv.id, p, 'PUT') : await post('/api/unit-debts', p)
+    closeModal()
+    toast(`بدهی ${moneyU(r.amount)} برای واحد ${faDigit(u.number || '')} ${inv ? 'ویرایش' : 'ثبت'} شد${r.collected > 0 ? ` · ${moneyU(r.collected)} از آن پرداخت‌شده است` : ''}`)
+    refresh()
+  })
+}
+
 function invoiceForm(inv) {
+  if (inv && inv.single_unit) return unitDebtForm(inv.single_unit, inv)
   const store = { doc: null, custom: {} }
   const cats = META.categories, funds = META.funds
   const c0 = inv ? catById(inv.category_id) : (cats.find(c => !c.is_charge_cat) || cats[0])
@@ -1049,14 +1081,14 @@ const showInvoice = guard(async id => {
         : kpi('وصول‌شده', money(i.collected)) + kpi('مانده', money(i.remaining), '', i.remaining > 0 ? 'bad' : '')}
     </div>
     ${i.from_fund ? `<div class="notice info" style="margin:0 0 12px">هزینهٔ جاری: از صندوق «${esc(i.fundName)}» پرداخت می‌شود و بین واحدها تقسیم نمی‌شود (از محل شارژِ ماهانه).</div>` : ''}
-    <div class="pline"><span>شمارهٔ سند (سیستمی)</span><b class="num">${faDigit(i.id)}</b></div>
+    <div class="pline"><span>شمارهٔ سند (سیستمی)</span><b class="num">${faDigit(i.seqNo || i.id)}</b></div>
     <div class="pline"><span>دسته</span><b>${esc(i.categoryName)}</b></div>
     <div class="pline"><span>تاریخ</span><b class="num">${faDigit(i.j_date)}</b></div>
-    ${i.from_fund ? '' : `<div class="pline"><span>روش تقسیم</span><b>${esc(i.methodFa)}</b></div>`}
-    <div class="pline"><span>نوع هزینه</span><b>${esc(i.kindFa)}</b></div>
+    ${i.single_unit ? '<div class="pline"><span>نوع</span><b>بدهیِ تکی — فقط همین واحد</b></div>' : i.from_fund ? '' : `<div class="pline"><span>روش تقسیم</span><b>${esc(i.methodFa)}</b></div>`}
+    ${i.single_unit ? '' : `<div class="pline"><span>نوع هزینه</span><b>${esc(i.kindFa)}</b></div>`}
     <div class="pline"><span>صندوق</span><b>${esc(i.fundName)}</b></div>
-    ${i.from_fund ? '' : `<div class="pline"><span>واحد خالی سهم دارد؟</span><b>${i.include_vacant ? 'بله' : 'خیر'}</b></div>`}
-    ${i.from_fund ? '' : `<div class="pline"><span>پرداخت از جیب مدیر</span><b>${i.paid_by_manager ? 'بله' : 'خیر'}</b></div>`}
+    ${i.from_fund || i.single_unit ? '' : `<div class="pline"><span>واحد خالی سهم دارد؟</span><b>${i.include_vacant ? 'بله' : 'خیر'}</b></div>`}
+    ${i.from_fund || i.single_unit ? '' : `<div class="pline"><span>پرداخت از جیب مدیر</span><b>${i.paid_by_manager ? 'بله' : 'خیر'}</b></div>`}
     ${i.vendor ? `<div class="pline"><span>پیمانکار</span><b>${esc(i.vendor)}</b></div>` : ''}
     ${i.note ? `<div class="pline"><span>توضیح</span><b>${esc(i.note)}</b></div>` : ''}
     ${i.doc_no ? `<div class="pline"><span>شماره سند</span><b class="num">${escFa(i.doc_no)}</b></div>` : ''}
@@ -1455,7 +1487,7 @@ const showUnitCard = guard(async id => {
   $('#view').innerHTML =
     `<button class="btn small back printhide" id="backBtn">→ بازگشت</button>` +
     head(`کارت واحد ${faDigit(u.number)}`, `${u.resident_name || 'بدون ساکن'} · ${faDigit(u.area || 0)} متر · ${faDigit(u.occupants || 0)} نفر${u.occupied ? '' : ' · خالی'}`,
-      adminOnly(`<button class="btn" id="ucEdit">✏️ ویرایش واحد</button>${d.payments.some(p => p.leftover > 0) && d.shares.some(x => x.remaining > 0) ? '<button class="btn" id="ucCredit">استفاده از پیش‌پرداخت</button>' : ''}<button class="btn primary" id="ucPay">＋ ثبت دریافتی</button>`) +
+      adminOnly(`<button class="btn" id="ucEdit">✏️ ویرایش واحد</button>${d.payments.some(p => p.leftover > 0) && d.shares.some(x => x.remaining > 0) ? '<button class="btn" id="ucCredit">استفاده از پیش‌پرداخت</button>' : ''}<button class="btn" id="ucDebt">＋ ثبت بدهی</button><button class="btn primary" id="ucPay">＋ ثبت دریافتی</button>`) +
       `<button class="btn" id="ucStmt">🖨 صورت‌حساب</button><button class="btn" id="ucPdf">📄 PDF</button><a class="btn" href="/api/export/unit?id=${u.id}">⬇️ اکسل</a>`) +
     `<div class="kpis printhide">
       ${kpi(d.debt >= 0 ? 'بدهی کل' : TERMS.credit, money(Math.abs(d.debt)), '', d.debt > 0 ? 'bad' : d.debt < 0 ? 'good' : '')}
@@ -1512,6 +1544,7 @@ const showUnitCard = guard(async id => {
   }).catch(() => { })
   if ($('#ucEdit')) $('#ucEdit').onclick = () => unitForm(unitById(u.id))
   if ($('#ucPay')) $('#ucPay').onclick = () => paymentForm(u.id)
+  if ($('#ucDebt')) $('#ucDebt').onclick = () => unitDebtForm(u.id)
   if ($('#ucCredit')) $('#ucCredit').onclick = () => paymentForm(u.id, null, null, 0, true)
   $('#ucStmt').onclick = () => printOfficial(`/print/unit/${u.id}`, `صورت‌حساب واحد ${u.number}`)
   $('#ucPdf').onclick = () => saveUnitPdf(u)

@@ -194,6 +194,7 @@ function migrate() {
   addCol('invoices', 'recur_period', `TEXT DEFAULT ''`)
   addCol('invoices', 'is_billing', 'INTEGER DEFAULT 0')   // 1 = صورت‌حساب ساکن (شارژ/جریمه)، نه هزینه‌ی صندوق
   addCol('fund_txns', 'peer_fund_id', 'INTEGER')
+  addCol('invoices', 'single_unit', 'INTEGER DEFAULT 0')  // بدهیِ تکی: شناسهٔ واحدی که این بدهی (خسارت/متفرقه) فقط برای اوست
   addCol('users', 'recovery_hash', `TEXT DEFAULT ''`)     // کد بازیابیِ رمز (فقط هش، هرگز خودِ کد)
   addCol('users', 'recovery_salt', `TEXT DEFAULT ''`)
   addCol('users', 'recovery_set_at', `TEXT DEFAULT ''`)
@@ -617,7 +618,7 @@ const paymentLeftover = pay => pay.amount - paymentAllocated(pay.id)
 
 // سهم‌های تسویه‌نشده‌ی یک واحد، از قدیمی‌ترین فاکتور (مانده‌ی اولیه همیشه اول است)
 function openSharesOfUnit(unitId, onlyIds = null) {
-  const rows = db.prepare(`SELECT s.*, i.g_date, i.id inv_id, i.project_id proj_id, i.is_charge chg, i.is_opening opn, i.is_billing bill FROM invoice_shares s
+  const rows = db.prepare(`SELECT s.*, i.g_date, i.id inv_id, i.project_id proj_id, i.is_charge chg, i.is_opening opn, i.is_billing bill, i.single_unit, i.fund_id FROM invoice_shares s
     JOIN invoices i ON i.id=s.invoice_id WHERE s.unit_id=?
     ORDER BY i.g_date, i.id, s.id`).all(unitId)
   const filtered = onlyIds ? rows.filter(r => onlyIds.includes(r.id) || onlyIds.includes(r.invoice_id)) : rows
@@ -630,9 +631,11 @@ function fundBucket(fundId) {
   return bucketOfFund(f)
 }
 // آیا سهم s در سبدِ دستهٔ cat است؟ (chg=شارژ، opn=انتقالی، bill&proj=پروژه، باقی=قبوض/توزیعی)
-const shareInBucket = (s, cat) => cat === 'charge' ? (s.chg || s.opn || (s.bill && !s.proj_id))
+// بدهیِ تکیِ یک واحد (single_unit) در سبدِ همان صندوقی است که موقع ثبت انتخاب شده
+const singleInOmrani = s => !!s.single_unit && fundBucket(s.fund_id) === 'omrani'
+const shareInBucket = (s, cat) => cat === 'charge' ? (s.chg || s.opn || (s.bill && !s.proj_id && !singleInOmrani(s)))
   : cat === 'project' ? (s.bill && !!s.proj_id)
-  : (!s.chg && !s.opn && !s.bill && !s.proj_id)
+  : (singleInOmrani(s) || (!s.chg && !s.opn && !s.bill && !s.proj_id))
 
 // تخصیص یک پرداخت: اول به فاکتورهای هدف؛ سپس (جز در حالت strict) خودکار فقط روی سبدِ هم‌دستهٔ همان صندوقِ پرداخت
 function allocatePayment(paymentId, targetInvoiceIds = null, strict = false) {
@@ -1263,7 +1266,7 @@ function unitLedgerReport() {
   }
   const units = listUnits().filter(u => u.active || unitDebt(u.id) !== 0)
   const rows = units.map(u => {
-    const shares = db.prepare(`SELECT s.id, s.share_amount, i.is_charge, i.is_billing, i.is_opening, i.from_fund, i.project_id
+    const shares = db.prepare(`SELECT s.id, s.share_amount, i.is_charge, i.is_billing, i.is_opening, i.from_fund, i.project_id, i.single_unit, i.fund_id
       FROM invoice_shares s JOIN invoices i ON i.id=s.invoice_id WHERE s.unit_id=?`).all(u.id)
     let charge = 0, omrani = 0, projectDue = 0, projectBal = 0
     for (const s of shares) {
@@ -1272,7 +1275,7 @@ function unitLedgerReport() {
         projectDue += ((projBudget[s.project_id] || {})[u.id] || s.share_amount) - paid // تعهدِ مصوبه − پرداختی
         projectBal += ((projFinal[s.project_id] || {})[u.id] || 0) - paid                // مانده نسبت به هزینهٔ واقعی (طلب/بدهی)
       }
-      else if (s.is_charge || s.is_opening || s.is_billing) charge += Math.max(0, s.share_amount - shareAllocated(s.id))
+      else if (s.is_charge || s.is_opening || (s.is_billing && !singleInOmrani(s))) charge += Math.max(0, s.share_amount - shareAllocated(s.id))
       else if (!s.from_fund) omrani += Math.max(0, s.share_amount - shareAllocated(s.id))
     }
     // جمع خالص = بدهیِ قابلِ وصول (شارژ + قبوض + تعهدِ باقی‌ماندهٔ پروژه)؛ طلبِ مازادِ پروژه حساب نمی‌شود (بدون تصمیم هیئت‌مدیره برنمی‌گردد)
@@ -1286,7 +1289,7 @@ function unitLedgerReport() {
 // صورت‌حسابِ تفکیکیِ یک واحد: سه بخشِ شارژ(جاری) | قبوض و متفرقه | پروژه‌ها، با ریزِ هر ردیف
 function unitStatement(unitId) {
   const u = db.prepare(`SELECT * FROM units WHERE id=?`).get(unitId); if (!u) return null
-  const shares = db.prepare(`SELECT s.id, s.share_amount, i.title, i.j_date, i.is_charge, i.is_billing, i.is_opening, i.from_fund, i.project_id
+  const shares = db.prepare(`SELECT s.id, s.share_amount, i.title, i.j_date, i.is_charge, i.is_billing, i.is_opening, i.from_fund, i.project_id, i.single_unit, i.fund_id
     FROM invoice_shares s JOIN invoices i ON i.id=s.invoice_id WHERE s.unit_id=? ORDER BY i.g_date, i.id`).all(unitId)
   const charge = [], omrani = [], projects = []
   for (const s of shares) {
@@ -1297,7 +1300,7 @@ function unitStatement(unitId) {
     } else {
       const paid = shareAllocated(s.id)
       const row = { title: s.title, j_date: s.j_date, share: s.share_amount, paid, remaining: Math.max(0, s.share_amount - paid) }
-      if (s.is_charge || s.is_opening || s.is_billing) charge.push(row)
+      if (s.is_charge || s.is_opening || (s.is_billing && !singleInOmrani(s))) charge.push(row)
       else if (!s.from_fund) omrani.push(row)
     }
   }
@@ -2941,7 +2944,7 @@ const AUDIT_ENT = [
   [/^\/api\/contractor-invoices\/(\d+)$/, 'contractor_invoices', 'فاکتور پیمانکار'], [/^\/api\/expense-payments\/(\d+)$/, 'expense_payments', 'پرداخت هزینه'],
   [/^\/api\/funds\/(\d+)$/, 'funds', 'صندوق'], [/^\/api\/units\/(\d+)$/, 'units', 'واحد'], [/^\/api\/projects\/(\d+)$/, 'projects', 'پروژه']
 ]
-const AUDIT_CREATE = { '/api/invoices': ['invoices', 'فاکتور'], '/api/payments': ['payments', 'دریافتی'], '/api/payments/bulk': ['payments', 'دریافت گروهی'], '/api/contractor-invoices': ['contractor_invoices', 'فاکتور پیمانکار'], '/api/charge/issue': ['invoices', 'صدور شارژ'], '/api/charge/undo': ['invoices', 'برگرداندن صدور شارژ'] }
+const AUDIT_CREATE = { '/api/unit-debts': ['invoices', 'بدهی واحد'], '/api/invoices': ['invoices', 'فاکتور'], '/api/payments': ['payments', 'دریافتی'], '/api/payments/bulk': ['payments', 'دریافت گروهی'], '/api/contractor-invoices': ['contractor_invoices', 'فاکتور پیمانکار'], '/api/charge/issue': ['invoices', 'صدور شارژ'], '/api/charge/undo': ['invoices', 'برگرداندن صدور شارژ'] }
 function auditSnapshot(table, id) {
   const row = db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id); if (!row) return null
   if (table === 'invoices') { row._shares = db.prepare('SELECT unit_id, share_amount FROM invoice_shares WHERE invoice_id=?').all(id); row._fundPaid = invoiceFundPaid(id) }
@@ -3541,6 +3544,12 @@ async function handle(req, res) {
     if (path === '/api/invoices' && M === 'POST') {
       const b = await jbody(req)
       const r = await saveInvoice(null, b, user)
+      return r.error ? sendJSON(res, 400, r) : sendJSON(res, 200, r)
+    }
+    // بدهیِ تکیِ یک واحد (خسارت و متفرقه)
+    if (path === '/api/unit-debts' && M === 'POST') {
+      const b = await jbody(req)
+      const r = await saveUnitDebt(null, b, user)
       return r.error ? sendJSON(res, 400, r) : sendJSON(res, 200, r)
     }
     // ثبت گروهی هزینه‌ها (فرم صندوق‌دار) — هر ردیف یک فاکتور با روش پیش‌فرضِ دسته‌اش
@@ -4223,10 +4232,51 @@ function jDates(b) {
 }
 
 // ثبت یا ویرایش فاکتور با تسهیم کامل
+// ---------- بدهیِ تکی: خسارت یا هر مبلغی که فقط یک واحد بدهکار است ----------
+// صورت‌حسابِ ساکن است (is_billing)، نه هزینهٔ ساختمان؛ فقط یک سهم دارد و پولی از صندوق کم نمی‌کند
+function unitDebtCategoryId() {
+  const name = 'بدهی واحد (خسارت و متفرقه)'
+  const c = db.prepare(`SELECT id FROM expense_categories WHERE name=?`).get(name)
+  if (c) return c.id
+  return Number(db.prepare(`INSERT INTO expense_categories(name,default_method,include_vacant,default_fund_id,active,sort) VALUES(?,?,?,?,0,97)`)
+    .run(name, 'custom', 1, null).lastInsertRowid)
+}
+async function saveUnitDebt(cur, b, user) {
+  const unitId = cur ? cur.single_unit : +b.unitId
+  const u = db.prepare(`SELECT * FROM units WHERE id=?`).get(unitId)
+  if (!u) return { error: 'واحد یافت نشد' }
+  const title = String(b.title ?? (cur ? cur.title : '')).trim()
+  if (!title) return { error: 'بنویسید این بدهی بابت چیست' }
+  const amount = Math.round(+(b.amount ?? (cur ? cur.amount : 0)))
+  if (!(amount > 0)) return { error: 'مبلغ بدهی باید بزرگ‌تر از صفر باشد' }
+  const fundId = +b.fundId || (cur ? cur.fund_id : 0)
+  if (!db.prepare(`SELECT 1 FROM funds WHERE id=?`).get(fundId)) return { error: 'صندوق را انتخاب کنید' }
+  if (fundBucket(fundId) === 'project') return { error: 'بدهیِ پروژه از صفحهٔ خودِ پروژه ثبت می‌شود؛ صندوق شارژ یا قبوض و متفرقه را انتخاب کنید' }
+  const d = (b.jy || !cur) ? jDates(b) : { g_date: cur.g_date, j_date: cur.j_date }
+  if (d.error) return d
+  const note = String(b.note ?? (cur ? cur.note : '')).trim()
+  let docFile = cur ? cur.doc_file : ''
+  if (b.doc && b.doc.dataUrl) docFile = await saveDoc(b.doc, 'فاکتورها/' + safeFolder('بدهی واحد'))
+  let id
+  if (cur) {
+    id = cur.id
+    db.prepare(`UPDATE invoices SET title=?,amount=?,g_date=?,j_date=?,fund_id=?,note=?,doc_file=? WHERE id=?`).run(title, amount, d.g_date, d.j_date, fundId, note, docFile, id)
+  } else {
+    id = Number(db.prepare(`INSERT INTO invoices
+      (title,category_id,amount,g_date,j_date,method,include_vacant,fund_id,paid_by_manager,expense_kind,vendor,note,doc_file,from_fund,is_billing,single_unit,status,created_by,created_at)
+      VALUES(?,?,?,?,?,'custom',1,?,0,'unexpected','',?,?,0,1,?,'open',?,?)`)
+      .run(title, unitDebtCategoryId(), amount, d.g_date, d.j_date, fundId, note, docFile, unitId, user.id, nowISO()).lastInsertRowid)
+  }
+  writeShares(id, [{ unit_id: unitId, share_amount: amount }])
+  refreshInvoiceStatus(id)
+  return { ok: true, id, amount, unitId, collected: invoiceCollected(id) }
+}
+
 async function saveInvoice(id, b, user) {
   const cur = id ? db.prepare(`SELECT * FROM invoices WHERE id=?`).get(id) : null
   if (id && !cur) return { error: 'فاکتور یافت نشد' }
   if (cur && cur.is_opening) return { error: 'مانده‌ی اولیه از منوی «مانده اولیه» ویرایش شود' }
+  if (cur && cur.single_unit) return saveUnitDebt(cur, b, user)
   const title = (b.title || '').trim() || (cur ? cur.title : '')
   if (!title) return { error: 'عنوان فاکتور لازم است' }
   const catId = +b.categoryId || (cur ? cur.category_id : 0)
